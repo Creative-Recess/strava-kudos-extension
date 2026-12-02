@@ -6,10 +6,16 @@ const status = document.getElementById('status');
 const progress = document.getElementById('progress');
 const progressFill = document.getElementById('progressFill');
 
+// Whether this tab is on Strava. Its URL is only visible for Strava tabs (our host permission),
+// so on any other page the button offers to open Strava in a new tab instead.
+let onStrava = true;
+let lastRun;
+
 function renderRun(run = { status: 'idle' }) {
+    lastRun = run;
     const busy = run.status === 'loading' || run.status === 'running';
     giveKudosBtn.disabled = busy;
-    giveKudosBtn.textContent = busy ? 'Giving kudos…' : 'Give Kudos';
+    giveKudosBtn.textContent = busy ? 'Giving kudos…' : onStrava ? 'Give Kudos' : 'Open Strava & give kudos';
 
     progress.hidden = !busy;
     const percent = run.total > 0 ? Math.round((run.current / run.total) * 100) : 0;
@@ -19,7 +25,9 @@ function renderRun(run = { status: 'idle' }) {
     if (run.status === 'loading') {
         status.textContent = 'Loading your feed…';
     } else if (run.status === 'running') {
-        status.textContent = run.total > 0 ? `Giving kudos: ${run.current} of ${run.total}` : 'Finding activities…';
+        status.textContent = run.total > 0
+            ? `Giving kudos: ${run.current} of ${run.total}`
+            : run.loaded > 0 ? `Loading your feed: ${run.loaded} activities…` : 'Finding activities…';
     } else if (run.status === 'done') {
         status.textContent = run.message;
         status.classList.add(run.confirmed < run.attempted ? 'warning' : 'success');
@@ -56,4 +64,8 @@ chrome.storage.onChanged.addListener((changes) => {
 });
 
 chrome.storage.session.get('run').then(({ run }) => renderRun(run));
+chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+    onStrava = !!tab?.url?.startsWith('https://www.strava.com/');
+    renderRun(lastRun);
+});
 chrome.storage.local.get('dailyCounts').then(({ dailyCounts }) => renderStats(dailyCounts));
