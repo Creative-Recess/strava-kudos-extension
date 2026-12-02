@@ -1,10 +1,10 @@
-// Runs the kudos flow end to end: load the dashboard (opening Strava in a new tab if needed),
-// scroll the feed until it has 100 activities, give kudos.
+// Runs the kudos flow end to end: load the dashboard (opening Strava in a new tab if needed), then
+// give kudos to the activities on the page, scrolling for more, until 100 have been checked.
 // Lives in the service worker (not the popup) so it keeps going if the popup closes mid-run.
 // Progress is kept in chrome.storage.session so a reopened popup picks it up.
 
 const DASHBOARD_URL = 'https://www.strava.com/dashboard?num_entries=100';
-const IDLE_STATE = { status: 'idle', current: 0, total: 0, message: '' };
+const IDLE_STATE = { status: 'idle', given: 0, checked: 0, wanted: 0, message: '' };
 
 // Source of truth for the current run. Storage is only a mirror for the popup.
 let run = IDLE_STATE;
@@ -130,40 +130,53 @@ async function giveKudosInPage() {
         return { success: false, message: 'No kudos buttons found. Strava may have changed its page layout.' };
     }
 
-    // Strava no longer shows 100 entries up front (num_entries is capped), and loads more of the
-    // feed as you scroll. So keep scrolling to the bottom (and pressing any "load more" style
-    // button) until there are 100 activities, or the feed stops growing.
+    // Strava no longer shows 100 entries up front (num_entries is capped), and loads more of the feed
+    // as you scroll. So give kudos to the activities on the page, then scroll to the bottom (pressing any
+    // "load more" style button) for the next batch, and so on, until 100 activities have been checked or
+    // the feed stops growing. Kudos go out while the feed loads, and the ones already given stay given
+    // if loading stalls. Activities are tracked one by one (not by position), in case Strava takes
+    // older ones off the page as you scroll further down.
     const loadMoreButton = () => Array.from(document.querySelectorAll('main button, main a[role="button"]'))
         .find((el) => /^(load|show|see) more/i.test(el.textContent.trim()) && el.offsetParent !== null);
-    for (let misses = 0; buttons.length < WANTED && misses < 3;) {
-        chrome.runtime.sendMessage({ type: 'loaded', count: buttons.length });
-        const before = buttons.length;
-        buttons[buttons.length - 1].scrollIntoView({ block: 'end' });
+    const checked = new Set();
+    const clicked = [];
+    const report = () => chrome.runtime.sendMessage({ type: 'progress', given: clicked.length, checked: checked.size, wanted: WANTED });
+    report();
+
+    // Ask for the next batch first, then give kudos to this one while it loads.
+    const loadMore = () => {
+        findButtons().at(-1)?.scrollIntoView({ block: 'end' });
         window.scrollTo(0, document.documentElement.scrollHeight);
         loadMoreButton()?.click();
-        // Wait up to 4 seconds for more activities to appear.
-        for (let waited = 0; waited < 4000 && findButtons().length === before; waited += 250) await sleep(250);
-        await sleep(500); // let the rest of the new batch render
-        buttons = findButtons();
-        misses = buttons.length > before ? 0 : misses + 1;
+    };
+    const hasNew = () => findButtons().some((button) => !checked.has(button));
+
+    for (let misses = 0; checked.size < WANTED && misses < 3;) {
+        const fresh = findButtons().filter((button) => !checked.has(button)).slice(0, WANTED - checked.size);
+        if (checked.size + fresh.length < WANTED) loadMore();
+        for (const button of fresh) {
+            checked.add(button);
+            if (isKudosGiven(button)) continue;
+            button.click();
+            clicked.push(button);
+            report();
+            await sleep(CLICK_INTERVAL_MS);
+        }
+        report();
+        if (checked.size >= WANTED) break;
+
+        // Wait up to 4 seconds for activities not seen yet (they've usually arrived already).
+        if (!hasNew()) loadMore();
+        for (let waited = 0; waited < 4000 && !hasNew(); waited += 250) await sleep(250);
+        await sleep(300); // let the rest of the new batch render
+        misses = hasNew() ? 0 : misses + 1;
     }
-    buttons = buttons.slice(0, WANTED); // the 100 most recent
     window.scrollTo(0, 0);
-
-    const pending = buttons.filter((button) => !isKudosGiven(button));
-    const total = pending.length;
-    chrome.runtime.sendMessage({ type: 'progress', current: 0, total });
-
-    for (let i = 0; i < total; i++) {
-        if (!isKudosGiven(pending[i])) pending[i].click();
-        chrome.runtime.sendMessage({ type: 'progress', current: i + 1, total });
-        if (i < total - 1) await sleep(CLICK_INTERVAL_MS);
-    }
 
     // Give Strava a moment to update the buttons, then count only the kudos that stuck.
     await sleep(1500);
-    const confirmed = pending.filter(isKudosGiven).length;
-    return { success: true, attempted: total, confirmed };
+    const confirmed = clicked.filter(isKudosGiven).length;
+    return { success: true, attempted: clicked.length, confirmed, checked: checked.size };
 }
 
 async function runKudos(tabId) {
@@ -275,9 +288,7 @@ chrome.tabs.onRemoved.addListener((tabId) => inOrder(async () => {
 chrome.runtime.onMessage.addListener((message, sender) => {
     if (message.type === 'start') {
         runKudos(message.tabId);
-    } else if (message.type === 'loaded' && sender.tab) {
-        setRunState({ loaded: message.count });
     } else if (message.type === 'progress' && sender.tab) {
-        setRunState({ current: message.current, total: message.total });
+        setRunState({ given: message.given, checked: message.checked, wanted: message.wanted });
     }
 });

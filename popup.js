@@ -18,16 +18,17 @@ function renderRun(run = { status: 'idle' }) {
     giveKudosBtn.textContent = busy ? 'Giving kudos…' : onStrava ? 'Give Kudos' : 'Open Strava & give kudos';
 
     progress.hidden = !busy;
-    const percent = run.total > 0 ? Math.round((run.current / run.total) * 100) : 0;
+    // the bar fills as activities are checked, out of the 100 the run looks at
+    const percent = run.wanted > 0 ? Math.round((run.checked / run.wanted) * 100) : 0;
     progressFill.style.width = `${percent}%`;
 
     status.className = 'status';
     if (run.status === 'loading') {
         status.textContent = 'Loading your feed…';
     } else if (run.status === 'running') {
-        status.textContent = run.total > 0
-            ? `Giving kudos: ${run.current} of ${run.total}`
-            : run.loaded > 0 ? `Loading your feed: ${run.loaded} activities…` : 'Finding activities…';
+        status.textContent = run.checked > 0
+            ? `Gave kudos to ${run.given} so far · ${run.checked} of ${run.wanted} activities checked`
+            : 'Finding activities…';
     } else if (run.status === 'done') {
         status.textContent = run.message;
         status.classList.add(run.confirmed < run.attempted ? 'warning' : 'success');
