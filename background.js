@@ -36,6 +36,48 @@ async function recordKudos(count) {
     await chrome.storage.local.set({ dailyCounts });
 }
 
+/** Wait until the tab isn't loading any more (it may already be done). */
+async function waitUntilLoaded(tabId, timeoutMs = 30000) {
+    for (let waited = 0; waited < timeoutMs; waited += 250) {
+        if ((await chrome.tabs.get(tabId)).status === 'complete') return;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new Error('Strava took too long to load. Try again.');
+}
+
+/**
+ * Give kudos in the tab. If Strava replaces the page while that's running (it reloads or redirects the
+ * dashboard), the browser drops it ("Frame with ID 0 was removed"): then wait for the new page and go again.
+ */
+async function giveKudosInTab(tabId, tries = 3) {
+    for (let attempt = 1; ; attempt++) {
+        // A page replaced mid-run can fail, come back with no result, or (at the wrong moment) never come back
+        // at all. So also watch the tab: a new page starting to load means this one has been replaced.
+        let stopWatching;
+        const replacedPage = new Promise((resolve) => {
+            const listener = (updatedTabId, changeInfo) => {
+                if (updatedTabId === tabId && changeInfo.status === 'loading') resolve(null);
+            };
+            chrome.tabs.onUpdated.addListener(listener);
+            stopWatching = () => chrome.tabs.onUpdated.removeListener(listener);
+        });
+        const injected = chrome.scripting.executeScript({ target: { tabId }, func: giveKudosInPage }).then(([first]) => first);
+        injected.catch(() => {}); // if the tab is replaced first, this one's own failure no longer matters
+        try {
+            const injection = await Promise.race([injected, replacedPage]);
+            if (injection?.result) return injection.result;
+            if (attempt >= tries) throw new Error('Strava kept reloading the page. Try again.');
+        } catch (error) {
+            const replaced = /frame with id|was removed|no frame|frame was|page.*navigat/i.test(error.message);
+            if (!replaced || attempt >= tries) throw error;
+        } finally {
+            stopWatching();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        await waitUntilLoaded(tabId);
+    }
+}
+
 function waitForTabComplete(tabId, timeoutMs = 30000) {
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -43,9 +85,13 @@ function waitForTabComplete(tabId, timeoutMs = 30000) {
             reject(new Error('Strava took too long to load. Try again.'));
         }, timeoutMs);
 
-        // Only a page on Strava counts, so a new tab's blank page finishing first isn't mistaken for it.
+        // Only a load that starts after this was asked for, and ends on a Strava page, counts: the page that
+        // was there before (still loading, or a new tab's blank page) finishing first isn't mistaken for it.
+        let started = false;
         function listener(updatedTabId, changeInfo, tab) {
-            if (updatedTabId === tabId && changeInfo.status === 'complete' && tab.url?.startsWith('https://www.strava.com/')) {
+            if (updatedTabId !== tabId) return;
+            if (changeInfo.status === 'loading') started = true;
+            if (started && changeInfo.status === 'complete' && tab.url?.startsWith('https://www.strava.com/')) {
                 clearTimeout(timer);
                 chrome.tabs.onUpdated.removeListener(listener);
                 resolve();
@@ -131,7 +177,8 @@ async function runKudos(tabId) {
         let tab = await chrome.tabs.get(tabId);
         // tab.url is only visible for Strava tabs (our host permission), so undefined means "not Strava".
         // Then open the dashboard in a new tab and work there, leaving the user's page alone.
-        if (!tab.url?.startsWith('https://www.strava.com/')) {
+        const openedTab = !tab.url?.startsWith('https://www.strava.com/');
+        if (openedTab) {
             tab = await chrome.tabs.create({ url: 'about:blank', active: true, index: tab.index + 1 });
             tabId = tab.id;
         }
@@ -146,11 +193,17 @@ async function runKudos(tabId) {
             throw new Error('Log in to Strava in this tab, then try again.');
         }
 
+        // The popup closed when the new tab took focus: open it again there, so the run can be watched.
+        if (openedTab) {
+            try {
+                await chrome.action.openPopup({ windowId: tab.windowId });
+            } catch (error) {
+                console.warn('Could not reopen the popup:', error.message);
+            }
+        }
+
         await setRunState({ status: 'running' });
-        const [{ result }] = await chrome.scripting.executeScript({
-            target: { tabId },
-            func: giveKudosInPage,
-        });
+        const result = await giveKudosInTab(tabId);
 
         if (!result?.success) throw new Error(result?.message || 'Something went wrong on the page.');
 
