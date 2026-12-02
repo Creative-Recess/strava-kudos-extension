@@ -1,4 +1,5 @@
-// Runs the kudos flow end to end: load the 100-entry dashboard, wait for it, give kudos.
+// Runs the kudos flow end to end: load the dashboard (opening Strava in a new tab if needed),
+// scroll the feed until it has 100 activities, give kudos.
 // Lives in the service worker (not the popup) so it keeps going if the popup closes mid-run.
 // Progress is kept in chrome.storage.session so a reopened popup picks it up.
 
@@ -42,8 +43,9 @@ function waitForTabComplete(tabId, timeoutMs = 30000) {
             reject(new Error('Strava took too long to load. Try again.'));
         }, timeoutMs);
 
-        function listener(updatedTabId, changeInfo) {
-            if (updatedTabId === tabId && changeInfo.status === 'complete') {
+        // Only a page on Strava counts, so a new tab's blank page finishing first isn't mistaken for it.
+        function listener(updatedTabId, changeInfo, tab) {
+            if (updatedTabId === tabId && changeInfo.status === 'complete' && tab.url?.startsWith('https://www.strava.com/')) {
                 clearTimeout(timer);
                 chrome.tabs.onUpdated.removeListener(listener);
                 resolve();
@@ -56,6 +58,7 @@ function waitForTabComplete(tabId, timeoutMs = 30000) {
 // Injected into the Strava page. Must be self-contained: it is serialised and has no
 // access to anything else in this file.
 async function giveKudosInPage() {
+    const WANTED = 100;
     const CLICK_INTERVAL_MS = 400;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const findButtons = () => Array.from(document.querySelectorAll('button[data-testid="kudos_button"]'));
@@ -81,6 +84,26 @@ async function giveKudosInPage() {
         return { success: false, message: 'No kudos buttons found. Strava may have changed its page layout.' };
     }
 
+    // Strava no longer shows 100 entries up front (num_entries is capped), and loads more of the
+    // feed as you scroll. So keep scrolling to the bottom (and pressing any "load more" style
+    // button) until there are 100 activities, or the feed stops growing.
+    const loadMoreButton = () => Array.from(document.querySelectorAll('main button, main a[role="button"]'))
+        .find((el) => /^(load|show|see) more/i.test(el.textContent.trim()) && el.offsetParent !== null);
+    for (let misses = 0; buttons.length < WANTED && misses < 3;) {
+        chrome.runtime.sendMessage({ type: 'loaded', count: buttons.length });
+        const before = buttons.length;
+        buttons[buttons.length - 1].scrollIntoView({ block: 'end' });
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        loadMoreButton()?.click();
+        // Wait up to 4 seconds for more activities to appear.
+        for (let waited = 0; waited < 4000 && findButtons().length === before; waited += 250) await sleep(250);
+        await sleep(500); // let the rest of the new batch render
+        buttons = findButtons();
+        misses = buttons.length > before ? 0 : misses + 1;
+    }
+    buttons = buttons.slice(0, WANTED); // the 100 most recent
+    window.scrollTo(0, 0);
+
     const pending = buttons.filter((button) => !isKudosGiven(button));
     const total = pending.length;
     chrome.runtime.sendMessage({ type: 'progress', current: 0, total });
@@ -105,16 +128,22 @@ async function runKudos(tabId) {
     await setRunState({ status: 'loading' });
 
     try {
-        const tab = await chrome.tabs.get(tabId);
+        let tab = await chrome.tabs.get(tabId);
         // tab.url is only visible for Strava tabs (our host permission), so undefined means "not Strava".
+        // Then open the dashboard in a new tab and work there, leaving the user's page alone.
         if (!tab.url?.startsWith('https://www.strava.com/')) {
-            throw new Error('Open strava.com in this tab first.');
+            tab = await chrome.tabs.create({ url: 'about:blank', active: true, index: tab.index + 1 });
+            tabId = tab.id;
         }
 
         if (tab.url !== DASHBOARD_URL || tab.status !== 'complete') {
             const loaded = waitForTabComplete(tabId);
             await chrome.tabs.update(tabId, { url: DASHBOARD_URL });
             await loaded;
+        }
+        // Logged out, Strava sends the dashboard to its login page instead.
+        if (!(await chrome.tabs.get(tabId)).url?.startsWith('https://www.strava.com/dashboard')) {
+            throw new Error('Log in to Strava in this tab, then try again.');
         }
 
         await setRunState({ status: 'running' });
@@ -143,9 +172,58 @@ function summarise({ attempted, confirmed }) {
         : `Gave kudos to ${plural(confirmed)}. ${missed} more didn't go through. ${retry}`;
 }
 
+// Open the popup by itself when you arrive on Strava, as a nudge to give kudos.
+// The shortest time between two automatic openings: 0 opens it every time you arrive (for testing);
+// 24 * 60 * 60 * 1000 would make it once a day.
+const AUTO_OPEN_EVERY_MS = 0;
+
+// Arriving means a tab finishing loading a Strava page when it wasn't on Strava before, so moving
+// between pages within Strava doesn't count. Which tabs are on Strava is kept in session storage,
+// since the browser can stop this service worker between events.
+// Tab events are handled one at a time, in order: two pages finishing close together would otherwise
+// both read the list of Strava tabs before either saved its change.
+let tabEvents = Promise.resolve();
+const inOrder = (fn) => (tabEvents = tabEvents.then(fn).catch((error) => console.warn(error)));
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    // Leaving is spotted as soon as a page that isn't Strava starts loading; arriving once a Strava page has loaded.
+    if (changeInfo.status === 'loading' || changeInfo.status === 'complete') {
+        const isStrava = !!tab.url?.startsWith('https://www.strava.com/'); // only visible for Strava tabs (our host permission)
+        inOrder(() => onTabChanged(tabId, tab, isStrava, changeInfo.status === 'complete'));
+    }
+});
+
+async function onTabChanged(tabId, tab, isStrava, loaded) {
+    const { stravaTabs = [] } = await chrome.storage.session.get('stravaTabs');
+    const wasStrava = stravaTabs.includes(tabId);
+    if (!isStrava && wasStrava) await chrome.storage.session.set({ stravaTabs: stravaTabs.filter((id) => id !== tabId) });
+    if (!isStrava || !loaded || wasStrava) return;
+    await chrome.storage.session.set({ stravaTabs: [...stravaTabs, tabId] });
+    if (!tab.active) return;
+
+    await ready;
+    if (isBusy(run)) return; // the extension's own run is loading the dashboard
+    const { lastAutoOpen = 0 } = await chrome.storage.local.get('lastAutoOpen');
+    if (Date.now() - lastAutoOpen < AUTO_OPEN_EVERY_MS) return;
+    try {
+        await chrome.action.openPopup({ windowId: tab.windowId });
+        await chrome.storage.local.set({ lastAutoOpen: Date.now() });
+    } catch (error) {
+        // Older browsers only let an extension open its popup from a click; then it simply doesn't open.
+        console.warn('Could not open the popup by itself:', error.message);
+    }
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => inOrder(async () => {
+    const { stravaTabs = [] } = await chrome.storage.session.get('stravaTabs');
+    if (stravaTabs.includes(tabId)) await chrome.storage.session.set({ stravaTabs: stravaTabs.filter((id) => id !== tabId) });
+}));
+
 chrome.runtime.onMessage.addListener((message, sender) => {
     if (message.type === 'start') {
         runKudos(message.tabId);
+    } else if (message.type === 'loaded' && sender.tab) {
+        setRunState({ loaded: message.count });
     } else if (message.type === 'progress' && sender.tab) {
         setRunState({ current: message.current, total: message.total });
     }
