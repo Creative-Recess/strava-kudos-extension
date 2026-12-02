@@ -21,7 +21,7 @@ After pulling new changes, click the reload icon on the extension's card, then r
    On any page that isn't Strava, the button says **Open Strava & give kudos**: it opens your Strava dashboard in a new tab and works there.
 2. You need to be logged in to Strava.
 
-The extension loads your dashboard, scrolls the feed until it has your 100 most recent activities, and gives kudos to every one you haven't already kudosed.
+The extension loads your dashboard and gives kudos to every activity you haven't already kudosed, scrolling the feed for more as it goes, until it has checked your 100 most recent activities.
 You can close the popup while it runs - reopen it to check progress.
 The popup also opens by itself when you arrive on Strava from another site, as a nudge (moving between pages within Strava doesn't count).
 For now that's every time you arrive; `AUTO_OPEN_EVERY_MS` at the bottom of `background.js` sets the shortest gap between automatic openings, e.g. `24 * 60 * 60 * 1000` for once a day.
@@ -32,8 +32,9 @@ The popup also shows how many kudos you've given today, in the last 7 days and a
 - `background.js` (service worker) runs the whole flow, so it isn't interrupted when the popup closes.
   It navigates the tab to `/dashboard?num_entries=100` (opening a new tab first if the current one isn't on Strava), waits for the page to load, then injects a function that finds every `button[data-testid="kudos_button"]`.
 - Strava no longer shows 100 entries up front, whatever `num_entries` says, and loads more as you scroll.
-  So the function scrolls to the bottom of the feed (and presses any "load more" style button) until it has 100 activities, or the feed stops growing.
-  The popup shows how many it has loaded so far.
+  So the function gives kudos to the activities on the page while asking for the next batch (scrolling to the bottom of the feed, and pressing any "load more" style button), and repeats until it has checked 100 activities or the feed stops growing.
+  Kudos go out while the feed is still loading, and activities are tracked one by one, in case Strava takes older posts off the page as you scroll.
+  The popup shows how many kudos it has given and how many activities it has checked so far.
 - Buttons that already show kudos (filled icon, or a "View all kudos" title) are skipped.
 - The rest are clicked one at a time, 400ms apart, to stay well clear of Strava's rate limits.
 - After the last click it re-checks each button and only counts kudos that actually went through.
