@@ -43,8 +43,9 @@ function waitForTabComplete(tabId, timeoutMs = 30000) {
             reject(new Error('Strava took too long to load. Try again.'));
         }, timeoutMs);
 
-        function listener(updatedTabId, changeInfo) {
-            if (updatedTabId === tabId && changeInfo.status === 'complete') {
+        // Only a page on Strava counts, so a new tab's blank page finishing first isn't mistaken for it.
+        function listener(updatedTabId, changeInfo, tab) {
+            if (updatedTabId === tabId && changeInfo.status === 'complete' && tab.url?.startsWith('https://www.strava.com/')) {
                 clearTimeout(timer);
                 chrome.tabs.onUpdated.removeListener(listener);
                 resolve();
@@ -170,6 +171,53 @@ function summarise({ attempted, confirmed }) {
         ? `Couldn't give kudos to ${plural(missed)}. ${retry}`
         : `Gave kudos to ${plural(confirmed)}. ${missed} more didn't go through. ${retry}`;
 }
+
+// Open the popup by itself when you arrive on Strava, as a nudge to give kudos.
+// The shortest time between two automatic openings: 0 opens it every time you arrive (for testing);
+// 24 * 60 * 60 * 1000 would make it once a day.
+const AUTO_OPEN_EVERY_MS = 0;
+
+// Arriving means a tab finishing loading a Strava page when it wasn't on Strava before, so moving
+// between pages within Strava doesn't count. Which tabs are on Strava is kept in session storage,
+// since the browser can stop this service worker between events.
+// Tab events are handled one at a time, in order: two pages finishing close together would otherwise
+// both read the list of Strava tabs before either saved its change.
+let tabEvents = Promise.resolve();
+const inOrder = (fn) => (tabEvents = tabEvents.then(fn).catch((error) => console.warn(error)));
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    // Leaving is spotted as soon as a page that isn't Strava starts loading; arriving once a Strava page has loaded.
+    if (changeInfo.status === 'loading' || changeInfo.status === 'complete') {
+        const isStrava = !!tab.url?.startsWith('https://www.strava.com/'); // only visible for Strava tabs (our host permission)
+        inOrder(() => onTabChanged(tabId, tab, isStrava, changeInfo.status === 'complete'));
+    }
+});
+
+async function onTabChanged(tabId, tab, isStrava, loaded) {
+    const { stravaTabs = [] } = await chrome.storage.session.get('stravaTabs');
+    const wasStrava = stravaTabs.includes(tabId);
+    if (!isStrava && wasStrava) await chrome.storage.session.set({ stravaTabs: stravaTabs.filter((id) => id !== tabId) });
+    if (!isStrava || !loaded || wasStrava) return;
+    await chrome.storage.session.set({ stravaTabs: [...stravaTabs, tabId] });
+    if (!tab.active) return;
+
+    await ready;
+    if (isBusy(run)) return; // the extension's own run is loading the dashboard
+    const { lastAutoOpen = 0 } = await chrome.storage.local.get('lastAutoOpen');
+    if (Date.now() - lastAutoOpen < AUTO_OPEN_EVERY_MS) return;
+    try {
+        await chrome.action.openPopup({ windowId: tab.windowId });
+        await chrome.storage.local.set({ lastAutoOpen: Date.now() });
+    } catch (error) {
+        // Older browsers only let an extension open its popup from a click; then it simply doesn't open.
+        console.warn('Could not open the popup by itself:', error.message);
+    }
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => inOrder(async () => {
+    const { stravaTabs = [] } = await chrome.storage.session.get('stravaTabs');
+    if (stravaTabs.includes(tabId)) await chrome.storage.session.set({ stravaTabs: stravaTabs.filter((id) => id !== tabId) });
+}));
 
 chrome.runtime.onMessage.addListener((message, sender) => {
     if (message.type === 'start') {

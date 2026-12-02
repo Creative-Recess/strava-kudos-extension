@@ -23,6 +23,8 @@ After pulling new changes, click the reload icon on the extension's card, then r
 
 The extension loads your dashboard, scrolls the feed until it has your 100 most recent activities, and gives kudos to every one you haven't already kudosed.
 You can close the popup while it runs - reopen it to check progress.
+The popup also opens by itself when you arrive on Strava from another site, as a nudge (moving between pages within Strava doesn't count).
+For now that's every time you arrive; `AUTO_OPEN_EVERY_MS` at the bottom of `background.js` sets the shortest gap between automatic openings, e.g. `24 * 60 * 60 * 1000` for once a day.
 The popup also shows how many kudos you've given today, in the last 7 days and all time.
 
 ## How it works
@@ -36,9 +38,13 @@ The popup also shows how many kudos you've given today, in the last 7 days and a
 - The rest are clicked one at a time, 400ms apart, to stay well clear of Strava's rate limits.
 - After the last click it re-checks each button and only counts kudos that actually went through.
 - Run state lives in `chrome.storage.session` and daily totals in `chrome.storage.local`; `popup.js` just renders them.
+- Opening by itself: `background.js` watches tabs load, keeps the list of tabs on Strava in `chrome.storage.session`, and calls `chrome.action.openPopup()` when a tab arrives on Strava.
+  That needs a recent Chromium (Chrome 127 or later); on older ones the call fails quietly and the popup only opens from a click.
 
 ## Troubleshooting
 
+- **The popup doesn't open by itself** - the browser may not allow it (it needs Chrome 127 or later, or a Brave built on it).
+  Open the extension's service worker console from its card on the extensions page to see the warning.
 - **"Log in to Strava in this tab, then try again."** - Strava sent the dashboard to its login page.
 - **Fewer than 100 activities** - the feed stopped growing before 100 (a quiet feed, or Strava changed how it loads more).
   The loading loop is the `for (let misses = 0; ...)` block in `giveKudosInPage`.
