@@ -28,12 +28,17 @@ function todayKey() {
     return new Date().toLocaleDateString('en-CA');
 }
 
-async function recordKudos(count) {
-    if (count === 0) return;
-    const { dailyCounts = {} } = await chrome.storage.local.get('dailyCounts');
-    const key = todayKey();
-    dailyCounts[key] = (dailyCounts[key] || 0) + count;
-    await chrome.storage.local.set({ dailyCounts });
+// Daily totals for the popup. Kudos are recorded one at a time as they're confirmed, in order, so two
+// arriving together can't both read the old total.
+let recording = Promise.resolve();
+function recordKudos(count) {
+    recording = recording.then(async () => {
+        const { dailyCounts = {} } = await chrome.storage.local.get('dailyCounts');
+        const key = todayKey();
+        dailyCounts[key] = (dailyCounts[key] || 0) + count;
+        await chrome.storage.local.set({ dailyCounts });
+    }).catch((error) => console.warn(error));
+    return recording;
 }
 
 /** Wait until the tab isn't loading any more (it may already be done). */
@@ -82,6 +87,10 @@ async function giveKudosInTab(tabId, tries = 3) {
         }
         await new Promise((resolve) => setTimeout(resolve, 500));
         await waitUntilLoaded(tabId);
+        // A replaced page that isn't the dashboard any more is usually Strava's login page.
+        if (!(await chrome.tabs.get(tabId)).url?.startsWith('https://www.strava.com/dashboard')) {
+            throw new Error('Log in to Strava in this tab, then try again.');
+        }
     }
 }
 
@@ -164,45 +173,73 @@ async function giveKudosInPage() {
         // older ones off the page as you scroll further down.
         const loadMoreButton = () => Array.from(document.querySelectorAll('main button, main a[role="button"]'))
             .find((el) => /^(load|show|see) more/i.test(el.textContent.trim()) && el.offsetParent !== null);
+        // Each activity is known by its link (/activities/<id>), so its button can be found again if Strava
+        // redraws it after a click (or takes it off the page and puts it back); the button itself otherwise.
+        const keyOf = (button) => {
+            for (let el = button.parentElement, depth = 0; el && depth < 12; el = el.parentElement, depth++) {
+                const id = el.querySelector('a[href*="/activities/"]')?.getAttribute('href').match(/\/activities\/(\d+)/)?.[1];
+                if (id) return id;
+            }
+            return button;
+        };
+        const buttonFor = (key, original) => findButtons().find((button) => keyOf(button) === key) ?? (original.isConnected ? original : null);
+        const kudosStuck = (key, original) => {
+            const button = buttonFor(key, original);
+            return !!button && isKudosGiven(button);
+        };
+
         const checked = new Set();
-        const clicked = [];
-        const report = () => chrome.runtime.sendMessage({ type: 'progress', given: clicked.length, checked: checked.size, wanted: WANTED });
+        let attempted = 0;
+        let confirmed = 0;
+        const unconfirmed = []; // clicked, but no kudos showing yet: looked at again at the end
+        const report = () => chrome.runtime.sendMessage({ type: 'progress', given: confirmed, checked: checked.size, wanted: WANTED });
+        // Each kudos is counted the moment it shows, so the totals keep it even if the run fails later.
+        const counted = () => {
+            confirmed++;
+            chrome.runtime.sendMessage({ type: 'given' });
+        };
         report();
 
-        // Ask for the next batch first, then give kudos to this one while it loads.
         const loadMore = () => {
             findButtons().at(-1)?.scrollIntoView({ block: 'end' });
             window.scrollTo(0, document.documentElement.scrollHeight);
             loadMoreButton()?.click();
         };
-        const hasNew = () => findButtons().some((button) => !checked.has(button));
+        const hasNew = () => findButtons().some((button) => !checked.has(keyOf(button)));
 
         for (let misses = 0; checked.size < WANTED && misses < 3;) {
-            const fresh = findButtons().filter((button) => !checked.has(button)).slice(0, WANTED - checked.size);
-            if (checked.size + fresh.length < WANTED) loadMore();
+            const fresh = findButtons().filter((button) => !checked.has(keyOf(button))).slice(0, WANTED - checked.size);
             for (const button of fresh) {
-                checked.add(button);
+                const key = keyOf(button);
+                if (checked.has(key)) continue;
+                checked.add(key);
                 if (isKudosGiven(button)) continue;
-                button.click();
-                clicked.push(button);
-                report();
+                // Bring it on screen first, as you would: some feeds only keep nearby posts working.
+                button.scrollIntoView({ block: 'center' });
+                await sleep(100);
+                (buttonFor(key, button) ?? button).click();
+                attempted++;
                 await sleep(CLICK_INTERVAL_MS);
+                if (kudosStuck(key, button)) counted();
+                else unconfirmed.push([key, button]);
+                report();
             }
             report();
             if (checked.size >= WANTED) break;
 
-            // Wait up to 4 seconds for activities not seen yet (they've usually arrived already).
-            if (!hasNew()) loadMore();
+            // Then scroll to the bottom for the next batch, waiting up to 4 seconds for activities not seen yet.
+            loadMore();
             for (let waited = 0; waited < 4000 && !hasNew(); waited += 250) await sleep(250);
             await sleep(300); // let the rest of the new batch render
             misses = hasNew() ? 0 : misses + 1;
         }
         window.scrollTo(0, 0);
 
-        // Give Strava a moment to update the buttons, then count only the kudos that stuck.
-        await sleep(1500);
-        const confirmed = clicked.filter(isKudosGiven).length;
-        return { success: true, attempted: clicked.length, confirmed, checked: checked.size };
+        // Give Strava a moment, then look again at the ones that hadn't shown yet.
+        if (unconfirmed.length) await sleep(1500);
+        for (const [key, button] of unconfirmed) if (kudosStuck(key, button)) counted();
+        report();
+        return { success: true, attempted, confirmed, checked: checked.size };
     }
 }
 
@@ -247,7 +284,6 @@ async function runKudos(tabId) {
 
         if (!result?.success) throw new Error(result?.message || 'Something went wrong on the page.');
 
-        await recordKudos(result.confirmed);
         await setRunState({ status: 'done', ...result, message: summarise(result) });
     } catch (error) {
         await setRunState({ status: 'error', message: error.message });
@@ -315,6 +351,8 @@ chrome.tabs.onRemoved.addListener((tabId) => inOrder(async () => {
 chrome.runtime.onMessage.addListener((message, sender) => {
     if (message.type === 'start') {
         runKudos(message.tabId);
+    } else if (message.type === 'given' && sender.tab) {
+        recordKudos(1);
     } else if (message.type === 'progress' && sender.tab) {
         setRunState({ given: message.given, checked: message.checked, wanted: message.wanted });
     }
