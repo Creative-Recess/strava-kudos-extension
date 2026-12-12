@@ -26,6 +26,7 @@ You can close the popup while it runs - reopen it to check progress.
 The popup also opens by itself when you arrive on Strava from another site, as a nudge (moving between pages within Strava doesn't count).
 For now that's every time you arrive; `AUTO_OPEN_EVERY_MS` at the bottom of `background.js` sets the shortest gap between automatic openings, e.g. `24 * 60 * 60 * 1000` for once a day.
 The popup also shows how many kudos you've given today, in the last 7 days and all time.
+Those go up as each kudos lands, so a run that stops partway still counts what it gave.
 
 ## How it works
 
@@ -37,7 +38,8 @@ The popup also shows how many kudos you've given today, in the last 7 days and a
   The popup shows how many kudos it has given and how many activities it has checked so far.
 - Buttons that already show kudos (filled icon, or a "View all kudos" title) are skipped.
 - The rest are clicked one at a time, 400ms apart, to stay well clear of Strava's rate limits.
-- After the last click it re-checks each button and only counts kudos that actually went through.
+- Each activity is scrolled into view, clicked, and checked a moment later by finding its button again (by its `/activities/<id>` link), since Strava redraws the button after a kudos.
+  Only kudos that actually show are counted, each as it lands.
 - Run state lives in `chrome.storage.session` and daily totals in `chrome.storage.local`; `popup.js` just renders them.
 - Opening by itself: `background.js` watches tabs load, keeps the list of tabs on Strava in `chrome.storage.session`, and calls `chrome.action.openPopup()` when a tab arrives on Strava.
   That needs a recent Chromium (Chrome 127 or later); on older ones the call fails quietly and the popup only opens from a click.
