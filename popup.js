@@ -27,7 +27,7 @@ function renderRun(run = { status: 'idle' }) {
         status.textContent = 'Loading your feed…';
     } else if (run.status === 'running') {
         status.textContent = run.checked > 0
-            ? `Gave kudos to ${run.given} so far · ${run.checked} of ${run.wanted} activities checked`
+            ? `${run.checked} of ${run.wanted} activities checked`
             : 'Finding activities…';
     } else if (run.status === 'done') {
         status.textContent = run.message;
