@@ -53,7 +53,7 @@ Those go up as each kudos lands, so a run that stops partway still counts what i
   The loading loop is the `for (let misses = 0; ...)` block in `giveKudosInPage`.
 - **"No kudos buttons found."** - Strava has probably changed its page markup.
   Inspect a kudos button on the dashboard and update the selector in `giveKudosInPage` in `background.js`.
-- **"N more didn't go through"** - Strava rejected some kudos, most likely due to rate limiting.
+- **"N kudos didn't go through"** - Strava rejected some kudos, most likely due to rate limiting.
   Wait a while and run it again; it will only retry the ones that are missing.
 
 ## Icons
