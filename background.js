@@ -291,14 +291,12 @@ async function runKudos(tabId) {
 }
 
 function summarise({ attempted, confirmed }) {
+    // The Today stat under this message already shows how many kudos went out, so these messages
+    // only need to mention a count when it's new information: how many didn't go through.
     if (attempted === 0) return 'Everyone already has your kudos.';
-    const plural = (n) => `${n} ${n === 1 ? 'activity' : 'activities'}`;
     const missed = attempted - confirmed;
-    if (missed === 0) return `Gave kudos to ${plural(confirmed)}.`;
-    const retry = 'Strava may be rate limiting - try again later.';
-    return confirmed === 0
-        ? `Couldn't give kudos to ${plural(missed)}. ${retry}`
-        : `Gave kudos to ${plural(confirmed)}. ${missed} more didn't go through. ${retry}`;
+    if (missed === 0) return 'All caught up.';
+    return `${missed} kudos didn't go through. Strava may be limiting how many you can give, so try again in a few minutes.`;
 }
 
 // Open the popup by itself when you arrive on Strava, as a nudge to give kudos.
